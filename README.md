@@ -64,6 +64,15 @@ The daemon decides where each job runs.
   After a start, it reserves memory on the GPU (`--mem`, or 30% of the total) until the memory use goes up or 120 s pass. Each GPU then cools down for 30 s.
 - Order: higher priority first, then first come first served. A job that does not fit is skipped and later jobs can go first (backfill). A job that waits more than 30 minutes holds its place.
 
+### Idle reclaim
+
+Off by default (`idle_reclaim`). When it is on, each round, before placing jobs, the daemon tracks the GPU utilization of every running job.
+A job becomes idle when its mean utilization stays ≤ `idle_max_util` with no sample above `idle_peak_util`; a busy sample resets the count.
+An idle job is stopped (TERM, then KILL after `kill_grace`) when it has been idle for `idle_duration` and a job that has waited `idle_queue_wait` is blocked by its GPU,
+or when it has been idle for `idle_force_after`. The job ends as `killed`, and `gpuq show` / `gpuq status -a` show the reason in the note.
+Jobs are exempt during `idle_grace` after start, on GPUs below `idle_min_mem`, when their name matches `idle_exempt_names`, or when they were added with `-e GPUQ_NO_RECLAIM=1`.
+Set `idle_reclaim_dry_run` first to see in `daemon.log` which jobs would be stopped.
+
 ## Multiple machines
 
 The daemon runs on one machine. It starts jobs on that machine directly and on other machines over SSH:
@@ -90,6 +99,16 @@ The daemon reads it again every round, so changes apply at once.
 | `service` | `{}` | Optional `start` / `stop` / `status` shell commands, for example for supervisord |
 | `owner_path_patterns` | `["^/home/([A-Za-z][A-Za-z0-9_.-]+)"]` | For root submissions without `-u` or `$GPUQ_USER`: regexes on the current directory; group 1 is the owner name |
 | `owner_skip` | `["gpuq", "data", …]` | Names that `owner_path_patterns` must not return |
+| `idle_reclaim` | false | Stop running jobs that hold a GPU but leave it idle (see [Idle reclaim](#idle-reclaim)) |
+| `idle_reclaim_dry_run` | false | Only log which jobs would be stopped |
+| `idle_max_util` / `idle_peak_util` | 5 / 20 | A job is idle while its mean GPU utilization is ≤ 5% and no sample is > 20% |
+| `idle_min_samples` | 6 | Minimum idle samples before a job counts as idle |
+| `idle_grace` | 3600 | Seconds after start during which a job is never idle |
+| `idle_duration` | 21600 | Idle seconds after which a job is stopped when a queued job needs its GPU |
+| `idle_force_after` | 86400 | Idle seconds after which a job is stopped even with an empty queue (0 = off) |
+| `idle_queue_wait` | 1800 | A queued job must wait this long before it counts as demand |
+| `idle_min_mem` | 0.30 | GPUs with less effective used memory are not reclaimed |
+| `idle_exempt_names` | `[]` | Regexes on job names that are never reclaimed (for example long-running services) |
 
 ## Security model
 

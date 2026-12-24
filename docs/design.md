@@ -53,6 +53,15 @@
 5. 每张卡每轮最多放 1 个任务。放上去后立即加预留（`--mem`，未声明时按 30% × 总显存）。
 6. 所有 agent 调用（采样、查活、启动、kill）都是异步子进程，超时或取消时杀掉子进程。多台机器的采样、`starting` 复核、同一轮的多个启动并发执行，并发上限 `max_concurrency`（默认 4）。放置决策串行做完、写好预留后再并发启动，所以并发不会抢卡。CLI 写 `meta.kick` 后，守护进程约 1s 内被唤醒。SIGTERM 时优雅退出。单轮超过 `tick_timeout`（300s）会被取消，下一轮继续。
 
+### 5.1 闲置回收（`idle_reclaim`，默认关）
+
+在第 3 步之后、第 4 步之前执行：
+
+- 每个运行中任务记录 `idle_since / idle_samples / idle_sum / idle_peak`（tasks 表新列）。本轮采样 ≤ `idle_peak_util` 则累加；> `idle_peak_util` 清零。`idle_samples ≥ idle_min_samples` 且平均 ≤ `idle_max_util` 才算闲置。
+- 回收条件：闲置 ≥ `idle_duration` 且有排队 ≥ `idle_queue_wait`、能去这台机器的任务被该卡挡住（独占，或占比 ≥ `mem_threshold`）；或闲置 ≥ `idle_force_after`（无论有无排队）。
+- 豁免：启动后 `idle_grace` 内；卡的有效占比 < `idle_min_mem`；任务名匹配 `idle_exempt_names`；入队环境带 `GPUQ_NO_RECLAIM=1`。多个任务共享一张闲置卡时同一轮只回收一个。
+- 回收：条件更新 `state='killed'`、`note='闲置回收：…'`，再经 agent `kill`（TERM，`kill_grace` 后 KILL）。`idle_reclaim_dry_run` 时只写日志，每个闲置周期一条。
+
 ## 6. 启动任务
 
 - 远端生成 `run.sh`，用 `setsid` 起成独立进程组，所以守护进程重启不影响任务。环境变量包括：入队时的环境（含 conda，`--no-env` 关闭）、`CUDA_DEVICE_ORDER=PCI_BUS_ID`、`CUDA_VISIBLE_DEVICES`、`GPUQ_TASK_ID`。工作目录默认是入队时的当前目录。
