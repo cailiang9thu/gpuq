@@ -42,6 +42,18 @@ DEFAULTS = {
     "max_concurrency": 4,        # 同时进行的 agent 调用（采样/启动/查活）上限
     "tick_timeout": 300,         # 单轮调度上限（秒）
     "idle_exit": 0,              # 无任务超过此秒数守护进程自动退出（0=常驻，服务模式必须为 0）
+    # 闲置回收：占着卡但 GPU 利用率持续很低的运行中任务，在有排队需求时被自动回收（置 killed，note 注明原因）
+    "idle_reclaim": False,       # 总开关；打开后每轮调度前先跑一次回收判定
+    "idle_max_util": 5,          # 单次采样利用率 ≤ 此值视为「低利用」
+    "idle_peak_util": 20,        # 连续低利用期间出现 > 此值的采样 → 视为干活中，闲置计时清零
+    "idle_min_samples": 6,       # 至少连续这么多个采样周期低利用才算数（防瞬时抖动）
+    "idle_grace": 3600,          # 任务启动后此秒数内不参与判定（加载权重/编译/预处理豁免）
+    "idle_duration": 21600,      # 持续低利用达到此秒数且队列有需求 → 回收
+    "idle_force_after": 86400,   # 持续低利用达到此秒数 → 不管有没有排队都回收（0=关闭）
+    "idle_queue_wait": 1800,     # 排队任务等待超过此秒数才构成回收的「需求」依据
+    "idle_min_mem": 0.30,        # 有效显存占比低于此值的卡不算占着（没有回收的必要）
+    "idle_reclaim_dry_run": False,  # True 时只记日志、不 kill（先观察误报）
+    "idle_exempt_names": [],     # 任务名匹配这些正则的不参与闲置回收（常驻服务等，如 "^apx-ep-"）
     # root 账户提交且未给 -u/$GPUQ_USER 时，按当前目录推断提交人：依次匹配，第 1 个捕获组即名字
     "owner_path_patterns": [r"^/home/([A-Za-z][A-Za-z0-9_.-]+)"],
     "owner_skip": ["gpuq", "data", "shared", "share", "public", "models", "datasets", "tmp", "envs"],
@@ -90,7 +102,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, cmd TEXT, cwd TEXT, env TEXT,
   host_allow TEXT, gpu_allow TEXT, n_gpus INTEGER, mem_mb REAL, priority INTEGER, exclusive INTEGER,
   state TEXT, host TEXT, gpus TEXT, pid INTEGER, pstart TEXT,
-  created_at REAL, started_at REAL, ended_at REAL, exit_code INTEGER, error TEXT, attempts INTEGER DEFAULT 0);
+  created_at REAL, started_at REAL, ended_at REAL, exit_code INTEGER, error TEXT, attempts INTEGER DEFAULT 0,
+  note TEXT, idle_since REAL, idle_peak REAL, idle_samples INTEGER, idle_sum REAL);
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
 CREATE TABLE IF NOT EXISTS reservations (
   id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER, host TEXT, gpu INTEGER, mb REAL,
@@ -122,7 +135,8 @@ def db():
     c.execute("PRAGMA busy_timeout=60000")
     c.executescript(SCHEMA)
     cols = {r[1] for r in c.execute("PRAGMA table_info(tasks)")}
-    for col, typ in (("owner", "TEXT"), ("run_as", "TEXT")):
+    for col, typ in (("owner", "TEXT"), ("run_as", "TEXT"), ("note", "TEXT"), ("idle_since", "REAL"),
+                     ("idle_peak", "REAL"), ("idle_samples", "INTEGER"), ("idle_sum", "REAL")):
         if col not in cols:
             c.execute("ALTER TABLE tasks ADD COLUMN %s %s" % (col, typ))
     if new:
@@ -375,6 +389,7 @@ class Scheduler:
                 if now >= r["expires_at"] or (used is not None and r["host"] in ok_hosts and
                                               used - r["baseline"] >= cfg["reserve_release_ratio"] * r["mb"]):
                     c.execute("DELETE FROM reservations WHERE id=?", (r["id"],))
+        await self.reclaim_idle(ok_hosts, now)
         await self.place(ok_hosts, now)
         set_meta(c, "last_tick", now)
 
@@ -393,6 +408,96 @@ class Scheduler:
                 self.c.execute("UPDATE tasks SET state='queued',host=NULL,gpus=NULL,started_at=NULL "
                                "WHERE id=? AND state='starting'", (t["id"],))
                 self.c.execute("DELETE FROM reservations WHERE task_id=?", (t["id"],))
+
+    # 1.5) 闲置回收：统计每张卡上运行中任务的 GPU 利用率，持续低利用且占显存的，在有排队需求时回收
+    def _idle_candidates(self, ok_hosts, now):
+        """更新每个运行中任务的闲置计时，返回满足回收条件的任务列表（不执行 kill）。
+        规则：连续采样中，平均利用率 ≤ idle_max_util 且没有单次采样 > idle_peak_util；
+        出现 > idle_peak_util 的采样即清零重计。新任务有 idle_grace 豁免；占卡低于 idle_min_mem 不算占着。"""
+        cfg, c = self.cfg, self.c
+        view = gpu_view(cfg, c, now)
+        queued = c.execute("SELECT * FROM tasks WHERE state='queued'").fetchall()
+        out, reclaimed_gpus = [], set()
+        for t in c.execute("SELECT * FROM tasks WHERE state='running'").fetchall():
+            if t["host"] not in ok_hosts:
+                continue
+            gpus = parse_list(t["gpus"]) or []
+            ts = [view.get((t["host"], g)) for g in gpus]
+            if not ts or any(v is None for v in ts):
+                continue
+            util = max((v["util"] or 0.0) for v in ts)
+            occupied = max(v["ratio"] for v in ts)
+            started = t["started_at"] or 0
+            env = json.loads(t["env"] or "{}")
+            exempt = (now - started < cfg["idle_grace"]) or bool(env.get("GPUQ_NO_RECLAIM")) \
+                or occupied < cfg["idle_min_mem"] \
+                or any(re.search(pat, t["name"] or "") for pat in cfg.get("idle_exempt_names") or [])
+            if exempt:
+                since, peak, n, total = None, None, 0, 0.0
+            elif t["idle_since"] is None:  # 不在低利用期：本次采样低才起算，否则维持清零
+                if util <= cfg["idle_peak_util"]:
+                    since, peak, n, total = now, util, 1, util
+                else:
+                    since, peak, n, total = None, None, 0, 0.0
+            elif util > cfg["idle_peak_util"]:  # 出现尖峰 → 清零重计
+                since, peak, n, total = None, None, 0, 0.0
+            else:
+                since, peak, n, total = t["idle_since"], max(t["idle_peak"] or 0.0, util), \
+                    (t["idle_samples"] or 0) + 1, (t["idle_sum"] or 0.0) + util
+            with tx(c):
+                c.execute("UPDATE tasks SET idle_since=?, idle_peak=?, idle_samples=?, idle_sum=? "
+                          "WHERE id=? AND state='running'", (since, peak, n, total, t["id"]))
+            if since is None or n < cfg["idle_min_samples"] or total / n > cfg["idle_max_util"]:
+                continue
+            idle_for = now - since
+            if any((t["host"], g) in reclaimed_gpus for g in gpus):
+                continue
+            forced = bool(cfg["idle_force_after"]) and idle_for >= cfg["idle_force_after"]
+            # 需求判定：排队任务能去这台机器，且被这张卡挡住（独占，或占比 ≥ 阈值）
+            demand = forced
+            if not demand:
+                for q in queued:
+                    if now - q["created_at"] < cfg["idle_queue_wait"]:
+                        continue
+                    hallow = parse_list(q["host_allow"])
+                    if hallow and t["host"] not in hallow:
+                        continue
+                    blocked = any(v["host"] == t["host"] and t["id"] in v["tasks"] and
+                                  (v["excl"] or v["ratio"] >= cfg["mem_threshold"]) for k, v in view.items()
+                                  if k[0] == t["host"] and (not parse_list(q["gpu_allow"]) or k[1] in parse_list(q["gpu_allow"])))
+                    if blocked:
+                        demand = True
+                        break
+            if (forced or idle_for >= cfg["idle_duration"]) and demand:
+                out.append((t, idle_for, util, occupied, forced))
+                reclaimed_gpus.update((t["host"], g) for g in gpus)
+        return out
+
+    async def reclaim_idle(self, ok_hosts, now):
+        cfg, c = self.cfg, self.c
+        if not cfg.get("idle_reclaim"):
+            return
+        for t, idle_for, util, occupied, forced in self._idle_candidates(ok_hosts, now):
+            why = ("闲置 %.0f 分钟（利用率 %.0f%%，显存 %.0f%%）%s 回收" %
+                   (idle_for / 60, util, occupied * 100, "超时" if forced else "且队列有需求"))
+            if cfg.get("idle_reclaim_dry_run"):
+                if t["idle_samples"] == cfg["idle_min_samples"]:  # 每个闲置周期只记一次，避免每轮刷屏
+                    self.log("#%d [dry-run] 闲置回收：%s（%s）" % (t["id"], why, t["name"]))
+                continue
+            with tx(c):
+                n = c.execute("UPDATE tasks SET state='killed',ended_at=?,note=?,idle_since=NULL,idle_samples=0,idle_sum=0 "
+                              "WHERE id=? AND state='running'", (now, "闲置回收：" + why, t["id"])).rowcount
+                c.execute("DELETE FROM reservations WHERE task_id=?", (t["id"],))
+            if not n:
+                continue
+            self.log("#%d 闲置回收：%s（%s GPU %s）" % (t["id"], why, t["name"], t["gpus"]))
+            try:
+                r = await self.call(host_cfg(cfg, t["host"]), "kill",
+                                    {"pid": t["pid"], "start": t["pstart"], "grace": cfg["kill_grace"]},
+                                    timeout=cfg["kill_grace"] + 60)
+                self.log("#%d 已终止（%s）" % (t["id"], r.get("signal") or r.get("reason")))
+            except Exception as e:
+                self.log("#%d 已标记回收，但远端 kill 失败：%s（pid %s @ %s）" % (t["id"], e, t["pid"], t["host"]))
 
     # 2) 放置：串行决策 + 预留，再并发启动
     async def place(self, ok_hosts, now):
@@ -886,7 +991,8 @@ def render_status(cfg, c, show_all, as_json, mine=False):
             tu = ",".join("%d%%" % round(u) if u is not None else "?" for u in us) or "-"
         req = "%d卡" % t["n_gpus"] + (" %sG" % gb(t["mem_mb"]) if t["mem_mb"] else "") + (" 独占" if t["exclusive"] else "")
         trows.append(["#%d" % t["id"], STATE_ZH.get(t["state"], t["state"]), t["owner"] or "-", task_where(t),
-                      short(t["name"], 28), req, tu, t["priority"], dur(age), mark or (short(t["error"], 30) if t["error"] else "")])
+                      short(t["name"], 28), req, tu, t["priority"], dur(age),
+                      mark or (short(t["error"], 30) if t["error"] else (short(t["note"], 30) if t["note"] else ""))])
     if trows:
         out.append(table(["ID", "状态", "提交人", "位置", "名称", "需求", "利用率", "优先级", "时长", "备注"], trows))
     else:
@@ -1184,7 +1290,7 @@ def cmd_show(cfg, c, a):
                  ("限定主机", d["host_allow"] or "任意"), ("限定卡", d["gpu_allow"] or "任意"), ("优先级", d["priority"]),
                  ("位置", task_where(t)), ("PID", d["pid"] or "-"), ("入队", fmt_t(d["created_at"])),
                  ("开始", fmt_t(d["started_at"])), ("结束", fmt_t(d["ended_at"])), ("退出码", d["exit_code"]),
-                 ("错误", d["error"] or "-")]:
+                 ("备注", d["note"] or "-"), ("错误", d["error"] or "-")]:
         print("  %-6s %s" % (k, v))
 
 

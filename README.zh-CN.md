@@ -57,6 +57,9 @@ gpuq rm 12 --kill                  # 终止运行中的任务（整个进程组�
 - 有效已用 / 总显存 < `mem_threshold`（默认 0.30）的卡可以放任务；声明了 `--mem` 还要求剩余显存够。
 - 防抢卡：只有一个守护进程做决定；每张卡每轮最多放一个任务；任务启动后给卡加预留（`--mem` 或 30%×总显存），直到观察到显存涨上来或 120s 后释放；刚放过任务的卡冷却 30s。
 - 排序：优先级高的先，同优先级先到先得；放不下的跳过，看后面的（backfill）；排队超 30 分钟的任务会「卡位」，防止一直被插队。
+- 闲置回收（默认关，`idle_reclaim`）：每轮放置前统计运行中任务的 GPU 利用率。平均 ≤ `idle_max_util`（5%）且没有 > `idle_peak_util`（20%）的采样即为闲置，出现尖峰清零重计。
+  闲置满 `idle_duration`（6h）且有排队满 `idle_queue_wait`（30min）的任务被这张卡挡住，或闲置满 `idle_force_after`（24h），就终止（TERM，`kill_grace` 后 KILL），状态 `killed`，备注写原因。
+  豁免：启动后 `idle_grace`（1h）内、有效占比 < `idle_min_mem`（30%）、任务名匹配 `idle_exempt_names`（常驻服务）、入队时带 `-e GPUQ_NO_RECLAIM=1`。先开 `idle_reclaim_dry_run` 只在 `daemon.log` 记录。
 
 配置在 `$GPUQ_HOME/config.json`（阈值、周期、预留、冷却、`service` 服务命令、`owner_path_patterns` 目录推断提交人等），守护进程每轮重新读取，改完即生效。
 

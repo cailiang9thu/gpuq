@@ -488,5 +488,115 @@ class TestAsync(Base):
             self.assertEqual(d.wait(10), 0)  # SIGTERM 优雅退出
 
 
+class TestIdleReclaim(Base):
+    """闲置回收：调度前统计利用率滑窗，低利用的占卡任务在有排队需求时回收。"""
+    IDLE = dict(idle_reclaim=True, idle_window=60, idle_min_samples=1, idle_max_util=5, idle_peak_util=20,
+                idle_grace=0, idle_duration=0, idle_force_after=0, idle_queue_wait=0, idle_min_mem=0.1)
+
+    def setup_idle(self, util=0, mem="40G"):
+        self.set_gpus([{"index": 0, "total": 80 * GB, "used": 0, "util": util}])
+        self.a = self.add("--exclusive", "-e", "GPUQ_FAKE_MEM_MB=%d" % (40 * GB), "-e", "GPUQ_UTIL_TEST=1", cmd="sleep 60")
+        self.tick()
+        self.assertEqual(self.task(self.a)["state"], "running")
+        self.b = self.add(cmd="sleep 30")  # 排队等着同一张卡
+
+    def test_disabled_by_default(self):
+        self.setup_idle()
+        self.tick()
+        self.tick()
+        self.assertEqual(self.task(self.a)["state"], "running")
+
+    def test_reclaims_idle_when_queue_waits(self):
+        self.setup_idle()
+        self.tick(**self.IDLE)  # 第 1 次统计到 0% → 记 idle_since
+        self.tick(**self.IDLE)  # 持续低利用 + 有排队 → 回收
+        t = self.task(self.a)
+        self.assertEqual(t["state"], "killed")
+        self.assertIn("闲置回收", t["note"])
+        self.tick(**self.IDLE)  # 下一轮把排队任务放上去
+        self.assertEqual(self.task(self.b)["state"], "running")
+
+    def test_busy_gpu_not_reclaimed(self):
+        self.setup_idle(util=100)
+        self.tick(**self.IDLE)
+        self.tick(**self.IDLE)
+        self.assertEqual(self.task(self.a)["state"], "running")
+
+    def test_peak_util_resets_idle(self):
+        self.setup_idle(util=50)  # 窗口内有一个 50% 的采样 → 计时清零
+        self.tick(**dict(self.IDLE, idle_min_samples=2))
+        self.assertEqual(self.task(self.a)["idle_since"], None)
+        self.set_gpus([{"index": 0, "total": 80 * GB, "used": 0, "util": 0}])
+        self.tick(**dict(self.IDLE, idle_min_samples=2))
+        self.assertEqual(self.task(self.a)["state"], "running")  # 清零后只低利用 1 次，还不够
+        self.tick(**dict(self.IDLE, idle_min_samples=2))
+        self.assertEqual(self.task(self.a)["state"], "killed")
+
+    def test_average_util_must_be_low(self):
+        # 5% 与 15% 交替（都 ≤ idle_peak_util），平均 10% > idle_max_util → 不回收
+        self.set_gpus([{"index": 0, "total": 80 * GB, "used": 0, "util": 0}])
+        self.a = self.add("--exclusive", "-e", "GPUQ_FAKE_MEM_MB=%d" % (40 * GB), cmd="sleep 60")
+        self.tick()
+        self.add()
+        for u in (5, 15, 5, 15):
+            self.set_gpus([{"index": 0, "total": 80 * GB, "used": 0, "util": u}])
+            self.tick(**dict(self.IDLE, idle_min_samples=2))
+        self.assertEqual(self.task(self.a)["state"], "running")
+        # 之后连续 0% 采样把平均拉回 5% 以下 → 回收
+        self.set_gpus([{"index": 0, "total": 80 * GB, "used": 0, "util": 0}])
+        for _ in range(4):
+            self.tick(**dict(self.IDLE, idle_min_samples=2))
+        self.assertEqual(self.task(self.a)["state"], "killed")
+
+    def test_grace_after_start(self):
+        self.setup_idle()
+        self.tick(**dict(self.IDLE, idle_grace=3600))
+        self.tick(**dict(self.IDLE, idle_grace=3600))
+        self.assertEqual(self.task(self.a)["state"], "running")
+
+    def test_no_reclaim_without_queue_unless_forced(self):
+        self.set_gpus([{"index": 0, "total": 80 * GB, "used": 0, "util": 0}])
+        self.a = self.add("--exclusive", "-e", "GPUQ_FAKE_MEM_MB=%d" % (40 * GB), cmd="sleep 60")
+        self.tick()
+        self.tick(**self.IDLE)
+        self.tick(**self.IDLE)
+        self.assertEqual(self.task(self.a)["state"], "running")  # 无排队，不强收
+        self.tick(**dict(self.IDLE, idle_force_after=0.0001))    # 设了强收时限 → 回收
+        self.assertEqual(self.task(self.a)["state"], "killed")
+
+    def test_opt_out_env(self):
+        self.set_gpus([{"index": 0, "total": 80 * GB, "used": 0, "util": 0}])
+        self.a = self.add("--exclusive", "-e", "GPUQ_FAKE_MEM_MB=%d" % (40 * GB), "-e", "GPUQ_NO_RECLAIM=1", cmd="sleep 60")
+        self.tick()
+        self.add()
+        self.tick(**self.IDLE)
+        self.tick(**self.IDLE)
+        self.assertEqual(self.task(self.a)["state"], "running")
+
+    def test_exempt_names_config(self):
+        self.set_gpus([{"index": 0, "total": 80 * GB, "used": 0, "util": 0}])
+        self.a = self.add("-n", "apx-ep-main", "--exclusive", "-e", "GPUQ_FAKE_MEM_MB=%d" % (40 * GB), cmd="sleep 60")
+        self.tick()
+        self.add()
+        self.tick(**dict(self.IDLE, idle_exempt_names=["^apx-ep-"], idle_force_after=0.0001))
+        self.tick(**dict(self.IDLE, idle_exempt_names=["^apx-ep-"], idle_force_after=0.0001))
+        self.assertEqual(self.task(self.a)["state"], "running")
+        self.assertIsNone(self.task(self.a)["idle_since"])  # 豁免任务不计时
+
+    def test_dry_run_does_not_kill(self):
+        self.setup_idle()
+        self.tick(**dict(self.IDLE, idle_reclaim_dry_run=True))
+        self.tick(**dict(self.IDLE, idle_reclaim_dry_run=True))
+        self.assertEqual(self.task(self.a)["state"], "running")
+        self.assertTrue(any("闲置回收" in m for m in self.logs), self.logs)
+
+    def test_show_and_status_display_note(self):
+        self.setup_idle()
+        self.tick(**self.IDLE)
+        self.tick(**self.IDLE)
+        self.assertIn("闲置回收", self.cli("show", str(self.a)))
+        self.assertIn("闲置回收", self.cli("status", "-a"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
