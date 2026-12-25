@@ -9,7 +9,7 @@
   gpuq status [-a] [--json] [-w]     队列与 GPU 状态
   gpuq rm <id...> [--kill]           删除排队任务；运行中的需 --kill
   gpuq log <id> [-f] [-n 100]        查看远程日志
-  gpuq eta <id> 3h | --clear         设置/清除预估剩余时间（只显示，不影响调度）
+  gpuq eta <id> 3h | --clear         设置/清除预估剩余时间
   gpuq show <id> / prio <id> <p> / gpus / clean / host list|add|rm / daemon start|stop|status
 """
 import argparse, asyncio, base64, fcntl, hashlib, json, os, pwd, random, re, shlex, signal, socket, sqlite3, subprocess, sys, time, unicodedata
@@ -54,7 +54,17 @@ DEFAULTS = {
     "idle_queue_wait": 1800,     # 排队任务等待超过此秒数才构成回收的「需求」依据
     "idle_min_mem": 0.30,        # 有效显存占比低于此值的卡不算占着（没有回收的必要）
     "idle_reclaim_dry_run": False,  # True 时只记日志、不 kill（先观察误报）
-    "idle_exempt_names": [],     # 任务名匹配这些正则的不参与闲置回收（常驻服务等，如 "^apx-ep-"）
+    "idle_exempt_names": [],     # 任务名匹配这些正则的不参与闲置回收和超时抢占（常驻服务等，如 "^apx-ep-"）
+    # 超时抢占：填了预估时间、超时过了宽限的任务，在有排队任务确实能用上它的卡时让出来（没人等就不动）
+    "preempt": False,            # 总开关
+    "preempt_dry_run": False,    # True 时只记日志、不终止
+    "preempt_ratio": 0.5,        # 宽限 = 预估时长 × 此比例，再限制在下面两个值之间
+    "preempt_min_grace": 3600,
+    "preempt_max_grace": 43200,
+    "preempt_idle_after": 3600,  # 已超时且持续低利用达到此秒数 → 不必等宽限
+    "preempt_queue_wait": 1800,  # 排队超过此秒数的任务才能触发抢占
+    "preempt_kill_grace": 120,   # TERM 后留给任务存 checkpoint 的秒数，到期补 KILL
+    "preempt_settle": 60,        # 有任务刚被终止时，等此秒数让卡重新分配，再考虑抢占下一个
     # root 账户提交且未给 -u/$GPUQ_USER 时，按当前目录推断提交人：依次匹配，第 1 个捕获组即名字
     "owner_path_patterns": [r"^/home/([A-Za-z][A-Za-z0-9_.-]+)"],
     "owner_skip": ["gpuq", "data", "shared", "share", "public", "models", "datasets", "tmp", "envs"],
@@ -105,7 +115,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   state TEXT, host TEXT, gpus TEXT, pid INTEGER, pstart TEXT,
   created_at REAL, started_at REAL, ended_at REAL, exit_code INTEGER, error TEXT, attempts INTEGER DEFAULT 0,
   note TEXT, idle_since REAL, idle_peak REAL, idle_samples INTEGER, idle_sum REAL,
-  est_sec REAL, est_at REAL);
+  est_sec REAL, est_at REAL, kill_at REAL);
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
 CREATE TABLE IF NOT EXISTS reservations (
   id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER, host TEXT, gpu INTEGER, mb REAL,
@@ -139,7 +149,7 @@ def db():
     cols = {r[1] for r in c.execute("PRAGMA table_info(tasks)")}
     for col, typ in (("owner", "TEXT"), ("run_as", "TEXT"), ("note", "TEXT"), ("idle_since", "REAL"),
                      ("idle_peak", "REAL"), ("idle_samples", "INTEGER"), ("idle_sum", "REAL"),
-                     ("est_sec", "REAL"), ("est_at", "REAL")):
+                     ("est_sec", "REAL"), ("est_at", "REAL"), ("kill_at", "REAL")):
         if col not in cols:
             c.execute("ALTER TABLE tasks ADD COLUMN %s %s" % (col, typ))
     if new:
@@ -325,6 +335,31 @@ def gpu_block_reason(cfg, v, now, task=None):
     return None
 
 
+def reclaim_exempt(cfg, t):
+    """闲置回收和超时抢占共用的豁免：按任务名，或入队时带 GPUQ_NO_RECLAIM。"""
+    return bool(json.loads(t["env"] or "{}").get("GPUQ_NO_RECLAIM")) or \
+        any(re.search(pat, t["name"] or "") for pat in cfg.get("idle_exempt_names") or [])
+
+
+def preempt_grace(cfg, est_sec):
+    return min(max(est_sec * cfg["preempt_ratio"], cfg["preempt_min_grace"]), cfg["preempt_max_grace"])
+
+
+def preempt_reason(cfg, t, now):
+    """运行中任务可以被抢占的原因；不可抢占返回 None。只看任务自身，不看有没有人排队。"""
+    rem = eta_remaining(t, now) if t["state"] == "running" else None
+    if rem is None or rem >= 0 or t["kill_at"] or reclaim_exempt(cfg, t):
+        return None
+    base = "预估 %s，已超时 %s" % (fmt_eta(t["est_sec"]), fmt_eta(-rem))
+    if -rem >= preempt_grace(cfg, t["est_sec"]):
+        return base
+    n = t["idle_samples"] or 0
+    if t["idle_since"] and n >= cfg["idle_min_samples"] and t["idle_sum"] / n <= cfg["idle_max_util"] \
+            and now - t["idle_since"] >= cfg["preempt_idle_after"]:
+        return "%s，且闲置 %s" % (base, fmt_eta(now - t["idle_since"]))
+    return None
+
+
 class Scheduler:
     """一轮调度（asyncio）：并发采样各机器 → 回收结束任务 → 并发复核 starting → 释放预留 →
     串行决定放置（决策必须串行，保证同一轮不抢卡）→ 并发启动。数据库操作很短，直接同步执行。"""
@@ -340,8 +375,9 @@ class Scheduler:
     # 1) 采样 + 回收
     async def probe_all(self):
         tasks_by_host = {}
-        for t in self.c.execute("SELECT id,host,pid,pstart FROM tasks WHERE state='running'"):
-            tasks_by_host.setdefault(t["host"], []).append({"id": t["id"], "pid": t["pid"], "start": t["pstart"]})
+        for t in self.c.execute("SELECT id,host,pid,pstart,kill_at FROM tasks WHERE state='running'"):
+            tasks_by_host.setdefault(t["host"], []).append({"id": t["id"], "pid": t["pid"], "start": t["pstart"],
+                                                            "group": bool(t["kill_at"])})
 
         async def one(h):
             try:
@@ -371,6 +407,9 @@ class Scheduler:
                         continue
                     rc = s["rc"]
                     st = "lost" if rc is None else ("done" if rc == 0 else "failed")
+                    k = c.execute("SELECT kill_at FROM tasks WHERE id=?", (s["id"],)).fetchone()
+                    if k and k["kill_at"] and rc != 0:  # 是我们终止的，不算丢失/失败
+                        st = "killed"
                     n = c.execute("UPDATE tasks SET state=?,exit_code=?,ended_at=? WHERE id=? AND state='running'",
                                   (st, rc, now, s["id"])).rowcount
                     if n:
@@ -393,6 +432,8 @@ class Scheduler:
                                               used - r["baseline"] >= cfg["reserve_release_ratio"] * r["mb"]):
                     c.execute("DELETE FROM reservations WHERE id=?", (r["id"],))
         await self.reclaim_idle(ok_hosts, now)
+        await self.finish_stopping(ok_hosts, now)
+        await self.preempt_overdue(ok_hosts, now)
         await self.place(ok_hosts, now)
         set_meta(c, "last_tick", now)
 
@@ -422,7 +463,7 @@ class Scheduler:
         queued = c.execute("SELECT * FROM tasks WHERE state='queued'").fetchall()
         out, reclaimed_gpus = [], set()
         for t in c.execute("SELECT * FROM tasks WHERE state='running'").fetchall():
-            if t["host"] not in ok_hosts:
+            if t["host"] not in ok_hosts or t["kill_at"]:
                 continue
             gpus = parse_list(t["gpus"]) or []
             ts = [view.get((t["host"], g)) for g in gpus]
@@ -431,10 +472,7 @@ class Scheduler:
             util = max((v["util"] or 0.0) for v in ts)
             occupied = max(v["ratio"] for v in ts)
             started = t["started_at"] or 0
-            env = json.loads(t["env"] or "{}")
-            exempt = (now - started < cfg["idle_grace"]) or bool(env.get("GPUQ_NO_RECLAIM")) \
-                or occupied < cfg["idle_min_mem"] \
-                or any(re.search(pat, t["name"] or "") for pat in cfg.get("idle_exempt_names") or [])
+            exempt = now - started < cfg["idle_grace"] or occupied < cfg["idle_min_mem"] or reclaim_exempt(cfg, t)
             if exempt:
                 since, peak, n, total = None, None, 0, 0.0
             elif t["idle_since"] is None:  # 不在低利用期：本次采样低才起算，否则维持清零
@@ -478,9 +516,10 @@ class Scheduler:
 
     async def reclaim_idle(self, ok_hosts, now):
         cfg, c = self.cfg, self.c
-        if not cfg.get("idle_reclaim"):
+        if not (cfg.get("idle_reclaim") or cfg.get("preempt")):
             return
-        for t, idle_for, util, occupied, forced in self._idle_candidates(ok_hosts, now):
+        cands = self._idle_candidates(ok_hosts, now)  # 超时抢占也用闲置计时，所以只开抢占时照样统计
+        for t, idle_for, util, occupied, forced in cands if cfg.get("idle_reclaim") else []:
             why = ("闲置 %.0f 分钟（利用率 %.0f%%，显存 %.0f%%）%s 回收" %
                    (idle_for / 60, util, occupied * 100, "超时" if forced else "且队列有需求"))
             if cfg.get("idle_reclaim_dry_run"):
@@ -501,6 +540,77 @@ class Scheduler:
                 self.log("#%d 已终止（%s）" % (t["id"], r.get("signal") or r.get("reason")))
             except Exception as e:
                 self.log("#%d 已标记回收，但远端 kill 失败：%s（pid %s @ %s）" % (t["id"], e, t["pid"], t["host"]))
+
+    # 1.6) 超时抢占：先发 TERM 并记下 kill_at，任务保持 running（卡仍算占用），整组退出后才记为 killed；到期补 KILL
+    async def finish_stopping(self, ok_hosts, now):
+        for t in self.c.execute("SELECT * FROM tasks WHERE state='running' AND kill_at<=?", (now,)).fetchall():
+            if t["host"] not in ok_hosts:
+                continue
+            try:
+                await self.call(host_cfg(self.cfg, t["host"]), "kill", {"pid": t["pid"], "start": t["pstart"], "grace": 0})
+                self.log("#%d 到期未退出，已发 KILL" % t["id"])
+            except Exception as e:
+                self.log("#%d 补发 KILL 失败，下一轮重试：%s" % (t["id"], e))
+
+    def pick_preempt(self, ok_hosts, now):
+        """选一个让出卡的任务，返回 (任务, 原因, 受益的排队任务) 或 None。先选超时比例最大的。"""
+        cfg, c = self.cfg, self.c
+        victims = []
+        for t in c.execute("SELECT * FROM tasks WHERE state='running' AND est_sec IS NOT NULL").fetchall():
+            why = preempt_reason(cfg, t, now) if t["host"] in ok_hosts else None
+            if why:
+                victims.append((-eta_remaining(t, now) / t["est_sec"], t, why))
+        if not victims:
+            return None
+        view = gpu_view(cfg, c, now)
+        # 刚启动的任务会让卡短暂冷却/预留，这种「等一下就能放」的不算被挡住
+        soon = {k: dict(v, res=0.0, eff=v["used"], ratio=v["used"] / v["total"] if v["total"] else 1.0, last_start=0.0)
+                for k, v in view.items()}
+        waiting = [q for q in c.execute("SELECT * FROM tasks WHERE state='queued' ORDER BY priority DESC, created_at, id").fetchall()
+                   if now - q["created_at"] >= cfg["preempt_queue_wait"] and self.choose(q, soon, ok_hosts, now, set()) is None]
+        for _, t, why in sorted(victims, key=lambda x: -x[0]):
+            after = dict(view)
+            for g in parse_list(t["gpus"]) or []:
+                v = view.get((t["host"], g))
+                if v and v["tasks"] == [t["id"]]:  # 和别的任务共用的卡腾不空，不算数
+                    after[(t["host"], g)] = dict(v, used=0.0, res=0.0, eff=0.0, ratio=0.0, nprocs=0, tasks=[],
+                                                 excl=False, last_start=0.0)
+            for q in waiting:
+                if q["priority"] >= t["priority"] and self.choose(q, after, ok_hosts, now, set()):
+                    return t, why, q
+        return None
+
+    async def preempt_overdue(self, ok_hosts, now):
+        cfg, c = self.cfg, self.c
+        if not cfg.get("preempt"):
+            return
+        # 一次只停一个：前一个还没退干净，或刚有任务被终止、卡还没重新分配时，先不动
+        if c.execute("SELECT 1 FROM tasks WHERE (state='running' AND kill_at IS NOT NULL) OR (state='killed' AND ended_at>?) LIMIT 1",
+                     (now - cfg["preempt_settle"],)).fetchone():
+            return
+        pick = self.pick_preempt(ok_hosts, now)
+        if not pick:
+            return
+        t, why, q = pick
+        why = "超时抢占：%s，让给 #%d" % (why, q["id"])
+        if cfg.get("preempt_dry_run"):
+            key = "preempt_dry:%d" % t["id"]
+            if get_meta(c, key) != str(t["est_at"]):  # 每次设置预估只记一条，不每轮刷屏
+                set_meta(c, key, str(t["est_at"]))
+                self.log("#%d [dry-run] %s（%s）" % (t["id"], why, t["name"]))
+            return
+        with tx(c):  # 条件带上 est_at：提交人刚续了时间就不动它
+            n = c.execute("UPDATE tasks SET kill_at=?,note=? WHERE id=? AND state='running' AND est_at=?",
+                          (now + cfg["preempt_kill_grace"], why, t["id"], t["est_at"])).rowcount
+        if not n:
+            return
+        try:
+            await self.call(host_cfg(cfg, t["host"]), "term", {"pid": t["pid"], "start": t["pstart"]})
+            self.log("#%d %s（%s），已发 TERM，%ds 后补 KILL" % (t["id"], why, t["name"], cfg["preempt_kill_grace"]))
+        except Exception as e:  # TERM 没送到就撤销，不能让任务没收到通知就被 KILL
+            with tx(c):
+                c.execute("UPDATE tasks SET kill_at=NULL,note=NULL WHERE id=? AND state='running'", (t["id"],))
+            self.log("#%d 发 TERM 失败，下一轮重试：%s" % (t["id"], e))
 
     # 2) 放置：串行决策 + 预留，再并发启动
     async def place(self, ok_hosts, now):
@@ -1015,7 +1125,7 @@ def render_status(cfg, c, show_all, as_json, mine=False):
     out.append("叠加阈值：有效已用占比 < %d%% · %s" % (round(cfg["mem_threshold"] * 100), dstate))
     out.append("")
     utils = {(g["host"], g["idx"]): g["util"] for g in gdata}
-    trows, nxt = [], True
+    trows, nxt, live = [], True, cfg["preempt"] and not cfg["preempt_dry_run"]
     for t in tasks:
         if t["state"] == "queued":
             age, mark = now - t["created_at"], ("← 下一个" if nxt else "")
@@ -1031,7 +1141,7 @@ def render_status(cfg, c, show_all, as_json, mine=False):
             tu = ",".join("%d%%" % round(u) if u is not None else "?" for u in us) or "-"
         req = "%d卡" % t["n_gpus"] + (" %sG" % gb(t["mem_mb"]) if t["mem_mb"] else "") + (" 独占" if t["exclusive"] else "")
         trows.append(["#%d" % t["id"], STATE_ZH.get(t["state"], t["state"]), t["owner"] or "-", task_where(t),
-                      short(t["name"], 28), req, tu, t["priority"], dur(age), eta_text(t, now),
+                      short(t["name"], 28), req, tu, t["priority"], dur(age), eta_text(t, now) + (" 可抢占" if live and preempt_reason(cfg, t, now) else ""),
                       mark or (short(t["error"], 30) if t["error"] else (short(t["note"], 30) if t["note"] else ""))])
     if trows:
         out.append(table(["ID", "状态", "提交人", "位置", "名称", "需求", "利用率", "优先级", "时长", "剩余", "备注"], trows))
@@ -1364,11 +1474,13 @@ def cmd_eta(cfg, c, a):
     # 任务脚本给自己上报时放行：root 账户下按目录推断的提交人可能和入队时不同
     if t["owner"] and t["owner"] != me and not a.force and os.environ.get("GPUQ_TASK_ID") != str(a.id):
         sys.exit("#%d 是 %s 的任务（你是 %s），确认要改加 --force" % (a.id, t["owner"], me))
+    if t["state"] == "running" and t["kill_at"]:
+        sys.exit("#%d 正在终止（%s），不能再改预估时间" % (a.id, t["note"]))
     with tx(c):
-        n = c.execute("UPDATE tasks SET est_sec=?,est_at=? WHERE id=? AND state IN (%s)" % ",".join("?" * len(ACTIVE)),
+        n = c.execute("UPDATE tasks SET est_sec=?,est_at=? WHERE id=? AND kill_at IS NULL AND state IN (%s)" % ",".join("?" * len(ACTIVE)),
                       (sec, None if a.clear else time.time(), a.id) + ACTIVE).rowcount
     if not n:
-        sys.exit("#%d 已结束，不能设置预估剩余时间" % a.id)
+        sys.exit("#%d 已结束或正在终止，不能设置预估剩余时间" % a.id)
     t = c.execute("SELECT * FROM tasks WHERE id=?", (a.id,)).fetchone()
     print("#%d 已清除预估剩余时间" % a.id if a.clear else "#%d 预估剩余 → %s" % (a.id, eta_text(t, time.time())))
 
@@ -1463,7 +1575,7 @@ def main(argv=None):
     s.add_argument("--mem", help="每张卡预计显存，如 20G / 8000M")
     s.add_argument("-p", "--priority", type=int, default=0)
     s.add_argument("--exclusive", action="store_true", help="独占：只上空卡，且不再往上叠加")
-    s.add_argument("--eta", help="预计运行总时长，如 45m / 3h / 1d12h（只显示，不影响调度）")
+    s.add_argument("--eta", help="预计运行总时长，如 45m / 3h / 1d12h；开启超时抢占后，超时太久且有人排队会被终止")
     s.add_argument("--cwd", help="工作目录（默认当前目录）")
     s.add_argument("-e", "--env", action="append", help="额外环境变量 K=V，可多次")
     s.add_argument("--no-env", action="store_true", help="不继承当前 shell 的环境变量（默认继承，含 conda 环境）")

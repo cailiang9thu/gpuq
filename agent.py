@@ -41,6 +41,28 @@ def alive(pid, start):
     return start in (None, "", "-", st)
 
 
+def group_alive(pid, start):
+    """任务的整个进程组是否还有活进程。外层 bash 收到 TERM 会立刻退出，里面的训练进程可能还在存 checkpoint
+    或忽略了 TERM，只看外层 pid 会误判为已退出。组里还有进程时内核不会把这个 pid 分给别人。"""
+    if alive(pid, start):
+        return True
+    st = proc_start(pid)
+    if not os.path.isdir("/proc/self") or (st is not None and start not in (None, "", "-", st)):
+        return False  # 非 Linux，或 pid 已被别的进程复用（说明原进程组早已清空）
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % name) as f:
+                data = f.read()
+            state, _, pgrp = data[data.rindex(")") + 2:].split()[:3]
+        except Exception:
+            continue
+        if int(pgrp) == pid and state not in ("Z", "X"):
+            return True
+    return False
+
+
 # ---------------- GPU 采样 ----------------
 
 def read_gpus_smi():
@@ -137,7 +159,8 @@ def task_status(a, t):
         rc = int(open(os.path.join(d, "rc")).read().strip())
     except Exception:
         pass
-    return {"id": t["id"], "alive": bool(t.get("pid")) and alive(int(t["pid"]), t.get("start")), "rc": rc}
+    check = group_alive if t.get("group") else alive  # 正在终止的任务要等整组退干净
+    return {"id": t["id"], "alive": bool(t.get("pid")) and check(int(t["pid"]), t.get("start")), "rc": rc}
 
 
 def op_probe(a):
@@ -220,11 +243,20 @@ def op_launch(a):
     return {"exists": True, "pid": p.pid, "start": start or "-", "adopted": False}
 
 
+def op_term(a):
+    """只发 TERM 不等待：由守护进程在到期后再用 kill 补 KILL。"""
+    pid = int(a["pid"])
+    if not group_alive(pid, a.get("start")):
+        return {"sent": False}
+    os.killpg(pid, signal.SIGTERM)
+    return {"sent": True}
+
+
 def op_kill(a):
     pid, start, grace = int(a["pid"]), a.get("start"), float(a.get("grace", 10))
     if start == "-":
         start = None
-    if not alive(pid, start):
+    if not group_alive(pid, start):
         return {"killed": False, "reason": "not running"}
     try:
         os.killpg(pid, signal.SIGTERM)
@@ -232,7 +264,7 @@ def op_kill(a):
         return {"killed": False, "reason": "not running"}
     t0 = time.time()
     while time.time() - t0 < grace:
-        if not alive(pid, start):
+        if not group_alive(pid, start):
             return {"killed": True, "signal": "TERM"}
         time.sleep(0.5)
     try:
@@ -264,7 +296,7 @@ def shq_plain(s):
     return "'" + s.replace("'", "'\"'\"'") + "'"
 
 
-OPS = {"probe": op_probe, "launch": op_launch, "lookup": op_lookup, "kill": op_kill, "clean": op_clean}
+OPS = {"probe": op_probe, "launch": op_launch, "lookup": op_lookup, "term": op_term, "kill": op_kill, "clean": op_clean}
 
 if __name__ == "__main__":
     args = json.loads(base64.b64decode(sys.argv[1]).decode())

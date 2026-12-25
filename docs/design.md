@@ -66,7 +66,18 @@
 
 - tasks 表存 `est_sec`（预估秒数）和 `est_at`（设置时间）。运行中的剩余 = `est_sec − (now − max(est_at, started_at))`，排队中 = `est_sec`。
   排队时间因此不计入；启动失败退回排队时 `started_at` 清空，不需要额外处理。
-- 由 CLI 直接写库，只用于显示。守护进程不读这两列，调度、超时处理和闲置回收都不受影响。
+- 由 CLI 直接写库。放置顺序和闲置回收不看它，只有超时抢占（5.3）用。
+
+### 5.3 超时抢占（`preempt`，默认关）
+
+在闲置回收之后、放置之前执行：
+
+- 可抢占：超时 ≥ `clamp(est_sec × preempt_ratio, preempt_min_grace, preempt_max_grace)`；或已超时且闲置计时 ≥ `preempt_idle_after`。
+- 需求：对等待 ≥ `preempt_queue_wait` 的排队任务，先确认忽略冷却和预留后现有的卡仍放不下，再在「停掉这一个任务」的假想视图上跑同一个 `choose()`，放得下才抢占。
+  共用的卡不算腾空，因为拿不到单个任务的实际显存。需要同时停多个任务才放得下的情况不处理。
+- 终止是两段式：写 `kill_at` 并发 TERM，任务保持 `running`、卡仍算占用；整个进程组退出后记为 `killed`；过了 `kill_at` 还在就补 KILL。
+  不阻塞调度循环，守护进程中途重启也能接着处理。TERM 没送到会撤销 `kill_at`。
+- 有任务正在终止，或 `preempt_settle` 秒内有任务被终止时，不抢占下一个，避免为同一个需求连停几个。
 
 ## 6. 启动任务
 
@@ -74,7 +85,7 @@
 - 提交人：非 root 账户固定为登录名（按进程 uid 取，不认环境变量）。root 账户：`-u` > `$GPUQ_USER` > 按当前目录推断（`owner_path_patterns`）> root。
 - 防改库冒充：队列库是 666。入队时提交者在 `$GPUQ_HOME/stamps/<id>`（粘滞位目录）写一份凭证，内容是任务（命令、目录、环境、执行账户）的摘要，文件属主是提交账户。守护进程启动任务前核对属主和摘要，对不上就判失败。
 - 守护进程以 root 运行时，非 root 用户的任务用 `runuser -u <用户>` 执行。
-- `rm --kill`：`killpg` 先发 TERM，`kill_grace` 秒（10s）后补发 KILL。
+- `rm --kill`：`killpg` 先发 TERM，`kill_grace` 秒（10s）后补发 KILL。是否退出按整个进程组判断：外层 bash 收到 TERM 会先退出，训练进程可能还在。
 - `gpuq host add --users <账户>`：这台机器只接这些账户提交的任务，其他账户也看不到这台机器的卡。
 
 ## 7. 取 GPU 状态

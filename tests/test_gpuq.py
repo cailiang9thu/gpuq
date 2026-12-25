@@ -254,6 +254,28 @@ class TestLifecycle(Base):
         self.tick()
         self.assertEqual(self.task(b)["state"], "removed")
 
+    def test_kill_escalates_when_child_ignores_term(self):
+        """外层 bash 收到 TERM 就退出，但子进程忽略 TERM：必须按整个进程组判断存活，到期补发 KILL。"""
+        pidf = os.path.join(self.dir, "child.pid")
+        a = self.add(cmd="exec %s -c \"import signal,os,time; signal.signal(15, signal.SIG_IGN); "
+                         "open('%s','w').write(str(os.getpid())); time.sleep(60)\"" % (sys.executable, pidf))
+        self.tick()
+        t0 = time.time()
+        while time.time() - t0 < 10 and not (os.path.exists(pidf) and open(pidf).read()):
+            time.sleep(0.1)
+        child = int(open(pidf).read())
+        out = self.cli("rm", str(a), "--kill")
+        time.sleep(0.5)
+        try:
+            with open("/proc/%d/stat" % child) as f:
+                state = f.read().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            state = "gone"
+        if state not in ("Z", "X", "gone"):  # 僵尸 = 已死、等 init 回收
+            os.kill(child, 9)
+            self.fail("子进程还活着（%s）：%s" % (state, out))
+        self.assertIn("KILL", out)
+
     def test_rm_other_users_needs_force(self):
         a = self.add()
         self.c.execute("UPDATE tasks SET owner='someone' WHERE id=?", (a,))
@@ -690,6 +712,169 @@ class TestEta(Base):
         self.c.execute("ALTER TABLE old RENAME TO tasks")
         self.cli("eta", str(a), "3h")
         self.assertEqual(self.task(a)["est_sec"], 10800)
+
+
+class TestPreempt(Base):
+    """超时抢占：超过预估一定宽限、且有排队任务确实能用上这张卡时，先 TERM，到期再 KILL。"""
+    gpus = [{"index": 0, "total": 80 * GB, "used": 0, "util": 90}]
+    ON = dict(preempt=True, preempt_dry_run=False, preempt_kill_grace=30, preempt_settle=0)
+    BIG = ("--exclusive", "-e", "GPUQ_FAKE_MEM_MB=%d" % (40 * GB))
+
+    def over(self, *args, est="1h", ran=2.1, cmd="sleep 60"):
+        """起一个任务，并把开始时间拨回 ran 小时前。"""
+        a = self.add(*(self.BIG + (("--eta", est) if est else ()) + args), cmd=cmd)
+        self.tick()
+        self.assertEqual(self.task(a)["state"], "running")
+        t0 = time.time() - ran * 3600
+        self.c.execute("UPDATE tasks SET started_at=?,est_at=CASE WHEN est_sec IS NULL THEN NULL ELSE ? END WHERE id=?", (t0, t0, a))
+        return a
+
+    def waiting(self, *args, hours=1.0):
+        b = self.add(*args)
+        self.c.execute("UPDATE tasks SET created_at=? WHERE id=?", (time.time() - hours * 3600, b))
+        return b
+
+    def ptick(self, **over):
+        self.tick(**dict(self.ON, **over))
+
+    def assertKept(self, tid, **over):
+        self.ptick(**over)
+        self.assertEqual(self.task(tid)["state"], "running")
+        self.assertIsNone(self.task(tid)["kill_at"])
+
+    def until(self, fn, timeout=15):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if fn():
+                return
+            time.sleep(0.1)
+        self.fail("超时")
+
+    def test_grace(self):
+        for est, grace in ((0.5, 1), (6, 3), (24, 12), (72, 12)):
+            self.assertEqual(self.q.preempt_grace(self.cfg, est * 3600), grace * 3600)
+
+    def test_off_by_default(self):
+        a = self.over()
+        self.waiting()
+        self.tick()
+        self.tick()
+        self.assertIsNone(self.task(a)["kill_at"])
+
+    def test_preempts_then_places_waiter(self):
+        a = self.over()
+        b = self.waiting()
+        self.ptick()
+        self.assertIn("超时抢占", self.task(a)["note"])
+        self.assertIn("#%d" % b, self.task(a)["note"])
+        self.until(lambda: (self.ptick(), self.task(a)["state"] == "killed")[1])
+        self.until(lambda: (self.ptick(), self.task(b)["state"] == "running")[1])
+
+    def test_kept_when_no_reason(self):
+        a = self.over()
+        self.assertKept(a)                          # 没人排队
+        b = self.waiting(hours=0.1)
+        self.assertKept(a)                          # 等得不够久
+        self.c.execute("UPDATE tasks SET created_at=created_at-7200 WHERE id=?", (b,))
+        self.assertKept(a, preempt_ratio=3)         # 还在宽限内（1h 的 3 倍）
+        self.assertKept(a, idle_exempt_names=["^sleep"])
+        self.c.execute("UPDATE tasks SET priority=5 WHERE id=?", (a,))
+        self.assertKept(a)                          # 排队任务优先级更低
+        self.c.execute("UPDATE tasks SET priority=0,est_sec=NULL,est_at=NULL WHERE id=?", (a,))
+        self.assertKept(a)                          # 没填预估
+
+    def test_kept_when_waiter_would_not_fit(self):
+        a = self.over()
+        self.waiting("--mem", "100G")
+        self.waiting("-g", "2")
+        self.assertKept(a)
+
+    def test_kept_when_free_gpu_exists(self):
+        self.set_gpus([{"index": i, "total": 80 * GB, "used": 0, "util": 90} for i in range(2)])
+        a = self.over()
+        b = self.waiting()
+        self.ptick()
+        self.assertIsNone(self.task(a)["kill_at"])
+        self.assertEqual(self.task(b)["state"], "running")
+
+    def test_kept_when_gpu_shared(self):
+        self.set_gpus([{"index": 0, "total": 80 * GB, "used": 0, "util": 90}])
+        a, x = (self.add("--mem", "1G", "--eta", "1h", "-e", "GPUQ_FAKE_MEM_MB=%d" % (16 * GB)) for _ in range(2))
+        self.tick()
+        self.c.execute("UPDATE reservations SET expires_at=0")
+        self.tick()
+        self.assertEqual([self.task(i)["state"] for i in (a, x)], ["running"] * 2)
+        t0 = time.time() - 36000
+        self.c.execute("UPDATE tasks SET started_at=?,est_at=?", (t0, t0))
+        self.waiting("--exclusive")
+        self.assertKept(a)
+        self.assertKept(x)
+
+    def test_one_at_a_time_most_overdue_first(self):
+        self.set_gpus([{"index": i, "total": 80 * GB, "used": 0, "util": 90} for i in range(2)])
+        a = self.over(ran=3)
+        ignore = "exec %s -c 'import signal,time; signal.signal(15, signal.SIG_IGN); time.sleep(60)'" % sys.executable
+        b = self.over(ran=9, cmd=ignore)
+        time.sleep(1)
+        self.waiting()
+        self.waiting()
+        for _ in range(3):
+            self.ptick()
+        self.assertIsNotNone(self.task(b)["kill_at"])   # 超时比例最大的先停
+        self.assertIsNone(self.task(a)["kill_at"])      # 它还没退干净，不再停第二个
+        self.assertEqual(self.task(b)["state"], "running")
+        self.c.execute("UPDATE tasks SET kill_at=1 WHERE id=?", (b,))  # 到期 → KILL
+        self.until(lambda: (self.ptick(preempt=False), self.task(b)["state"] == "killed")[1])
+
+    def test_time_to_save_checkpoint(self):
+        ck, ready = os.path.join(self.dir, "ckpt"), os.path.join(self.dir, "ready")
+        code = ("import signal,sys,time\n"
+                "def h(*_):\n time.sleep(2); open('%s','w').write('saved'); sys.exit(0)\n"
+                "signal.signal(15,h); open('%s','w').close()\nwhile True: time.sleep(0.1)\n" % (ck, ready))
+        script = os.path.join(self.dir, "train.py")
+        with open(script, "w") as f:
+            f.write(code)
+        a = self.over(cmd="%s %s" % (sys.executable, script))
+        self.until(lambda: os.path.exists(ready))
+        b = self.waiting()
+        self.ptick()
+        self.ptick()
+        self.assertEqual(self.task(a)["state"], "running")  # 外层 bash 已退出，但还在存 checkpoint
+        self.assertEqual(self.task(b)["state"], "queued")   # 卡没腾出来，不放新任务
+        self.assertIn("超时抢占", self.cli("status"))
+        self.assertIn("正在终止", self.cli("eta", str(a), "3h", check=False))
+        self.until(lambda: (self.ptick(), self.task(a)["state"] == "killed")[1])
+        self.assertEqual(open(ck).read(), "saved")
+
+    def test_overdue_and_idle_does_not_wait_for_grace(self):
+        a = self.over(ran=1.1)                              # 只超时 6 分钟
+        self.waiting()
+        now = time.time()
+        self.assertKept(a)
+        self.set_gpus([{"index": 0, "total": 80 * GB, "used": 0, "util": 0}])
+        self.c.execute("UPDATE tasks SET idle_since=?,idle_samples=100,idle_sum=0,idle_peak=0 WHERE id=?", (now - 1800, a))
+        self.assertKept(a)                                  # 闲置才半小时
+        self.c.execute("UPDATE tasks SET idle_since=? WHERE id=?", (now - 3700, a))
+        self.ptick()
+        self.assertIsNotNone(self.task(a)["kill_at"])
+
+    def test_dry_run_logs_once(self):
+        a = self.over()
+        self.waiting()
+        for _ in range(3):
+            self.assertKept(a, preempt_dry_run=True)
+        self.assertEqual(len([m for m in self.logs if "[dry-run] 超时抢占" in m]), 1, self.logs)
+
+    def test_status_marks_preemptible_only_when_live(self):
+        self.over()
+        self.assertNotIn("可抢占", self.cli("status"))
+        cfg = self.q.load_cfg()
+        cfg.update(preempt=True, preempt_dry_run=True)
+        self.q.save_cfg(cfg)
+        self.assertNotIn("可抢占", self.cli("status"))
+        cfg["preempt_dry_run"] = False
+        self.q.save_cfg(cfg)
+        self.assertIn("可抢占", self.cli("status"))
 
 
 if __name__ == "__main__":
