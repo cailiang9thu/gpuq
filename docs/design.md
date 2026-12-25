@@ -62,6 +62,12 @@
 - 豁免：启动后 `idle_grace` 内；卡的有效占比 < `idle_min_mem`；任务名匹配 `idle_exempt_names`；入队环境带 `GPUQ_NO_RECLAIM=1`。多个任务共享一张闲置卡时同一轮只回收一个。
 - 回收：条件更新 `state='killed'`、`note='闲置回收：…'`，再经 agent `kill`（TERM，`kill_grace` 后 KILL）。`idle_reclaim_dry_run` 时只写日志，每个闲置周期一条。
 
+### 5.2 预估剩余时间
+
+- tasks 表存 `est_sec`（预估秒数）和 `est_at`（设置时间）。运行中的剩余 = `est_sec − (now − max(est_at, started_at))`，排队中 = `est_sec`。
+  排队时间因此不计入；启动失败退回排队时 `started_at` 清空，不需要额外处理。
+- 由 CLI 直接写库，只用于显示。守护进程不读这两列，调度、超时处理和闲置回收都不受影响。
+
 ## 6. 启动任务
 
 - 远端生成 `run.sh`，用 `setsid` 起成独立进程组，所以守护进程重启不影响任务。环境变量包括：入队时的环境（含 conda，`--no-env` 关闭）、`CUDA_DEVICE_ORDER=PCI_BUS_ID`、`CUDA_VISIBLE_DEVICES`、`GPUQ_TASK_ID`。工作目录默认是入队时的当前目录。

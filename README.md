@@ -45,12 +45,13 @@ The daemon decides where each job runs.
 
 | Command | Description |
 | --- | --- |
-| `gpuq add [options] -- cmd` | Add a job. `-w` wait; `-n` name; `-g` GPU count; `--mem 20G` memory per GPU; `-p` priority (higher first); `--on 0,3` allowed GPUs; `--host` allowed machines; `--exclusive` empty GPUs only; `--cwd`; `-e K=V`; `--no-env`; `-u` owner (root only) |
+| `gpuq add [options] -- cmd` | Add a job. `-w` wait; `-n` name; `-g` GPU count; `--mem 20G` memory per GPU; `-p` priority (higher first); `--on 0,3` allowed GPUs; `--host` allowed machines; `--exclusive` empty GPUs only; `--eta 6h` expected run time; `--cwd`; `-e K=V`; `--no-env`; `-u` owner (root only) |
 | `gpuq status` / `st` | Queue and GPU status |
 | `gpuq rm <id...>` | Remove queued jobs. `--kill` stops running jobs; `--all-queued` removes all your queued jobs; `--force` acts on other users' jobs |
 | `gpuq log <id> [-f] [-n 100]` | Show the job log |
 | `gpuq show <id>` | Job details (command, directory, GPUs, PID, exit code) |
 | `gpuq prio <id> <p>` | Change the priority of a queued job |
+| `gpuq eta <id> <time>` | Set the estimated remaining time, counted from now (`45m`, `3h`, `1d12h`); `--clear` removes it; `--force` acts on other users' jobs |
 | `gpuq gpus` | Sample the GPUs now |
 | `gpuq clean [--before days]` | Delete records and logs of finished jobs |
 | `gpuq host list/add/rm` | Manage machines. `--ssh <alias>` for remote machines; `--gpus 0,1` limits the GPUs; `--users root` accepts jobs only from these accounts |
@@ -63,6 +64,13 @@ The daemon decides where each job runs.
 - Only the daemon places jobs. It places at most one job per GPU per round.
   After a start, it reserves memory on the GPU (`--mem`, or 30% of the total) until the memory use goes up or 120 s pass. Each GPU then cools down for 30 s.
 - Order: higher priority first, then first come first served. A job that does not fit is skipped and later jobs can go first (backfill). A job that waits more than 30 minutes holds its place.
+
+### Estimated remaining time
+
+Optional. `gpuq add --eta 6h` sets the expected run time, and the countdown starts when the job starts. `gpuq eta <id> 3h` corrects it at any time.
+A job can report its own estimate with `gpuq eta $GPUQ_TASK_ID 45m`.
+`gpuq status` shows the remaining time, or `超时` (overdue) when it has passed; `status --json` has `remaining_sec`.
+It is only shown: it does not change scheduling, stop overdue jobs, or exempt a job from idle reclaim.
 
 ### Idle reclaim
 

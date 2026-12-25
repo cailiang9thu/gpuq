@@ -40,12 +40,13 @@ gpuq rm 12 --kill                  # 终止运行中的任务（整个进程组�
 
 | 命令 | 说明 |
 | --- | --- |
-| `gpuq add [选项] -- 命令` | 入队。`-w/--wait` 前台等待并返回任务退出码（Ctrl-C 退出排队/结束任务）；`-n` 名称、`-g` 卡数、`--mem 20G` 每卡预计显存、`-p` 优先级（大的先）、`--on 0,3` 限定卡、`--host` 限定机器、`--exclusive` 独占空卡、`--cwd`、`-e K=V`、`--no-env`、`-u` 提交人（仅 root 账户可用） |
+| `gpuq add [选项] -- 命令` | 入队。`-w/--wait` 前台等待并返回任务退出码（Ctrl-C 退出排队/结束任务）；`-n` 名称、`-g` 卡数、`--mem 20G` 每卡预计显存、`-p` 优先级（大的先）、`--on 0,3` 限定卡、`--host` 限定机器、`--exclusive` 独占空卡、`--eta 6h` 预计总时长、`--cwd`、`-e K=V`、`--no-env`、`-u` 提交人（仅 root 账户可用） |
 | `gpuq status` / `st` | 队列状态 |
 | `gpuq rm <id...>` | 删除排队任务；`--kill` 终止运行中的；`--all-queued` 删自己所有排队的；`--force` 允许动别人的 |
 | `gpuq log <id> [-f] [-n 100]` | 日志 |
 | `gpuq show <id>` | 详情（命令、目录、卡、PID、退出码…） |
 | `gpuq prio <id> <p>` | 改排队任务优先级 |
+| `gpuq eta <id> <时长>` | 设置预估剩余时间，从现在起算（`45m`、`3h`、`1d12h`）；`--clear` 清除；`--force` 允许改别人的 |
 | `gpuq gpus` | 实时采样 GPU |
 | `gpuq clean [--before 天数]` | 清理已结束任务的记录和日志 |
 | `gpuq host list/add/rm` | 管理参与调度的机器 |
@@ -57,6 +58,8 @@ gpuq rm 12 --kill                  # 终止运行中的任务（整个进程组�
 - 有效已用 / 总显存 < `mem_threshold`（默认 0.30）的卡可以放任务；声明了 `--mem` 还要求剩余显存够。
 - 防抢卡：只有一个守护进程做决定；每张卡每轮最多放一个任务；任务启动后给卡加预留（`--mem` 或 30%×总显存），直到观察到显存涨上来或 120s 后释放；刚放过任务的卡冷却 30s。
 - 排序：优先级高的先，同优先级先到先得；放不下的跳过，看后面的（backfill）；排队超 30 分钟的任务会「卡位」，防止一直被插队。
+- 预估剩余时间（选填）：`gpuq add --eta 6h` 填预计总时长，开始运行后倒计时；`gpuq eta <id> 3h` 随时修改；任务里可用 `gpuq eta $GPUQ_TASK_ID 45m` 自己上报。
+  只在 `status` / `show` 里显示（超过则显示「超时」），不影响调度，不会因超时终止任务，也不豁免闲置回收。
 - 闲置回收（默认关，`idle_reclaim`）：每轮放置前统计运行中任务的 GPU 利用率。平均 ≤ `idle_max_util`（5%）且没有 > `idle_peak_util`（20%）的采样即为闲置，出现尖峰清零重计。
   闲置满 `idle_duration`（6h）且有排队满 `idle_queue_wait`（30min）的任务被这张卡挡住，或闲置满 `idle_force_after`（24h），就终止（TERM，`kill_grace` 后 KILL），状态 `killed`，备注写原因。
   豁免：启动后 `idle_grace`（1h）内、有效占比 < `idle_min_mem`（30%）、任务名匹配 `idle_exempt_names`（常驻服务）、入队时带 `-e GPUQ_NO_RECLAIM=1`。先开 `idle_reclaim_dry_run` 只在 `daemon.log` 记录。
