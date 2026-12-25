@@ -59,7 +59,11 @@ gpuq rm 12 --kill                  # 终止运行中的任务（整个进程组�
 - 防抢卡：只有一个守护进程做决定；每张卡每轮最多放一个任务；任务启动后给卡加预留（`--mem` 或 30%×总显存），直到观察到显存涨上来或 120s 后释放；刚放过任务的卡冷却 30s。
 - 排序：优先级高的先，同优先级先到先得；放不下的跳过，看后面的（backfill）；排队超 30 分钟的任务会「卡位」，防止一直被插队。
 - 预估剩余时间（选填）：`gpuq add --eta 6h` 填预计总时长，开始运行后倒计时；`gpuq eta <id> 3h` 随时修改；任务里可用 `gpuq eta $GPUQ_TASK_ID 45m` 自己上报。
-  只在 `status` / `show` 里显示（超过则显示「超时」），不影响调度，不会因超时终止任务，也不豁免闲置回收。
+  在 `status` / `show` 里显示（超过则显示「超时」），不影响排队顺序，也不豁免闲置回收；只有开启超时抢占后，超时才可能被终止。
+- 超时抢占（默认关，`preempt`）：超时超过宽限（预估的 50%，最少 1h、最多 12h）的任务可被抢占；已超时且闲置满 1h 的不等宽限。没人等就不动。
+  触发条件：有任务排队满 30min、优先级不低于它、现有的卡都放不下、且停掉这一个任务后确实放得下（和别的任务共用的卡不算腾空）。一次只停一个，先停超时比例最大的。
+  先发 TERM，留 `preempt_kill_grace`（120s）存 checkpoint，再 KILL；状态 `killed`，备注写原因，不会自动重新排队。没填预估的任务、闲置回收豁免的任务都不会被抢占。
+  用 `gpuq eta <id> <时长>` 续时间。先开 `preempt_dry_run` 只在 `daemon.log` 记录。
 - 闲置回收（默认关，`idle_reclaim`）：每轮放置前统计运行中任务的 GPU 利用率。平均 ≤ `idle_max_util`（5%）且没有 > `idle_peak_util`（20%）的采样即为闲置，出现尖峰清零重计。
   闲置满 `idle_duration`（6h）且有排队满 `idle_queue_wait`（30min）的任务被这张卡挡住，或闲置满 `idle_force_after`（24h），就终止（TERM，`kill_grace` 后 KILL），状态 `killed`，备注写原因。
   豁免：启动后 `idle_grace`（1h）内、有效占比 < `idle_min_mem`（30%）、任务名匹配 `idle_exempt_names`（常驻服务）、入队时带 `-e GPUQ_NO_RECLAIM=1`。先开 `idle_reclaim_dry_run` 只在 `daemon.log` 记录。

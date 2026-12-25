@@ -70,7 +70,19 @@ The daemon decides where each job runs.
 Optional. `gpuq add --eta 6h` sets the expected run time, and the countdown starts when the job starts. `gpuq eta <id> 3h` corrects it at any time.
 A job can report its own estimate with `gpuq eta $GPUQ_TASK_ID 45m`.
 `gpuq status` shows the remaining time, or `超时` (overdue) when it has passed; `status --json` has `remaining_sec`.
-It is only shown: it does not change scheduling, stop overdue jobs, or exempt a job from idle reclaim.
+It does not change the placement order or exempt a job from idle reclaim. Overdue jobs are only stopped when preemption is on.
+
+### Overdue preemption
+
+Off by default (`preempt`). When it is on, a job that is overdue by more than its grace gives up its GPU, but only when another job needs it.
+The grace is `preempt_ratio` (50%) of the estimate, at least 1 h and at most 12 h. A job that is overdue and has been idle for `preempt_idle_after` (1 h) does not get the grace.
+
+- A job is stopped only for a queued job that has waited `preempt_queue_wait` (30 min), has the same or a higher priority, cannot start on any current GPU, and would fit after this one job stops.
+- One job stops at a time, the one with the largest overdue / estimate first. GPUs shared with other jobs do not count as freed.
+- The job gets TERM, then `preempt_kill_grace` (120 s) to save a checkpoint, then KILL. It ends as `killed` with the reason in the note. It is not queued again.
+- Jobs without an estimate, and jobs exempt from idle reclaim by `idle_exempt_names` or `GPUQ_NO_RECLAIM=1`, are never preempted.
+
+`gpuq eta <id> <time>` extends the estimate. Set `preempt_dry_run` first to see in `daemon.log` which jobs would be stopped.
 
 ### Idle reclaim
 
@@ -116,7 +128,14 @@ The daemon reads it again every round, so changes apply at once.
 | `idle_force_after` | 86400 | Idle seconds after which a job is stopped even with an empty queue (0 = off) |
 | `idle_queue_wait` | 1800 | A queued job must wait this long before it counts as demand |
 | `idle_min_mem` | 0.30 | GPUs with less effective used memory are not reclaimed |
-| `idle_exempt_names` | `[]` | Regexes on job names that are never reclaimed (for example long-running services) |
+| `idle_exempt_names` | `[]` | Regexes on job names that are never reclaimed or preempted (for example long-running services) |
+| `preempt` | false | Stop overdue jobs when a queued job needs their GPU (see [Overdue preemption](#overdue-preemption)) |
+| `preempt_dry_run` | false | Only log which job would be stopped |
+| `preempt_ratio` / `preempt_min_grace` / `preempt_max_grace` | 0.5 / 3600 / 43200 | Grace = estimate × ratio, limited to this range in seconds |
+| `preempt_idle_after` | 3600 | Idle seconds after which an overdue job loses its grace |
+| `preempt_queue_wait` | 1800 | Seconds a queued job must wait before it can preempt |
+| `preempt_kill_grace` | 120 | Seconds between TERM and KILL |
+| `preempt_settle` | 60 | Seconds to wait after any job was killed before preempting another |
 
 ## Security model
 
