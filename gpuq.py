@@ -9,6 +9,7 @@
   gpuq status [-a] [--json] [-w]     队列与 GPU 状态
   gpuq rm <id...> [--kill]           删除排队任务；运行中的需 --kill
   gpuq log <id> [-f] [-n 100]        查看远程日志
+  gpuq eta <id> 3h | --clear         设置/清除预估剩余时间（只显示，不影响调度）
   gpuq show <id> / prio <id> <p> / gpus / clean / host list|add|rm / daemon start|stop|status
 """
 import argparse, asyncio, base64, fcntl, hashlib, json, os, pwd, random, re, shlex, signal, socket, sqlite3, subprocess, sys, time, unicodedata
@@ -103,7 +104,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   host_allow TEXT, gpu_allow TEXT, n_gpus INTEGER, mem_mb REAL, priority INTEGER, exclusive INTEGER,
   state TEXT, host TEXT, gpus TEXT, pid INTEGER, pstart TEXT,
   created_at REAL, started_at REAL, ended_at REAL, exit_code INTEGER, error TEXT, attempts INTEGER DEFAULT 0,
-  note TEXT, idle_since REAL, idle_peak REAL, idle_samples INTEGER, idle_sum REAL);
+  note TEXT, idle_since REAL, idle_peak REAL, idle_samples INTEGER, idle_sum REAL,
+  est_sec REAL, est_at REAL);
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
 CREATE TABLE IF NOT EXISTS reservations (
   id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER, host TEXT, gpu INTEGER, mb REAL,
@@ -136,7 +138,8 @@ def db():
     c.executescript(SCHEMA)
     cols = {r[1] for r in c.execute("PRAGMA table_info(tasks)")}
     for col, typ in (("owner", "TEXT"), ("run_as", "TEXT"), ("note", "TEXT"), ("idle_since", "REAL"),
-                     ("idle_peak", "REAL"), ("idle_samples", "INTEGER"), ("idle_sum", "REAL")):
+                     ("idle_peak", "REAL"), ("idle_samples", "INTEGER"), ("idle_sum", "REAL"),
+                     ("est_sec", "REAL"), ("est_at", "REAL")):
         if col not in cols:
             c.execute("ALTER TABLE tasks ADD COLUMN %s %s" % (col, typ))
     if new:
@@ -817,6 +820,43 @@ def parse_mem(s):
     return float(s) * 1024.0  # 无单位按 GB
 
 
+def parse_duration(s):
+    """45m / 3h / 1d12h / 1.5h → 秒。必须带单位，避免分不清分钟和小时；不合法抛 ValueError。"""
+    num = r"(\d+(?:\.\d+)?)"
+    m = re.match("^(?:%sd)?(?:%sh)?(?:%sm)?(?:%ss)?$" % (num, num, num, num), s.strip().lower())
+    sec = sum(float(x or 0) * k for x, k in zip(m.groups(), (86400, 3600, 60, 1))) if m else 0
+    if sec <= 0:
+        raise ValueError("时长 %r 不合法，要带单位，如 45m、3h、1d12h" % s)
+    return sec
+
+
+def eta_remaining(t, now):
+    """预估剩余秒数：排队中=预估总时长；运行中从「设置时间」和「开始时间」中较晚的起倒计时（负数=已超时）。
+    没设置或已结束返回 None。"""
+    if t["est_sec"] is None or t["state"] not in ACTIVE:
+        return None
+    if t["state"] == "queued":
+        return t["est_sec"]
+    return t["est_sec"] - (now - max(t["est_at"] or 0, t["started_at"] or now))
+
+
+def fmt_eta(sec):
+    if sec < 0:
+        return "超时 " + fmt_eta(-sec)
+    if sec < 60:
+        return "<1m"
+    d, r = divmod(int(sec), 86400)
+    h, r = divmod(r, 3600)
+    m = r // 60
+    parts = [(d, "d"), (h, "h")] if d else [(h, "h"), (m, "m")]
+    return "".join("%d%s" % (n, u) for n, u in parts if n)
+
+
+def eta_text(t, now):
+    rem = eta_remaining(t, now)
+    return "-" if rem is None else ("需 " if t["state"] == "queued" else "") + fmt_eta(rem)
+
+
 def task_digest(tid, cmd, cwd, env, run_as):
     return hashlib.sha256(json.dumps([tid, cmd, cwd, env, run_as], ensure_ascii=False).encode()).hexdigest()
 
@@ -963,7 +1003,7 @@ def render_status(cfg, c, show_all, as_json, mine=False):
     if as_json:
         print(json.dumps({"daemon": list(info) if info else None, "last_tick": last, "mem_threshold": cfg["mem_threshold"],
                           "hosts": {k: dict(v) for k, v in hs.items() if host_visible(cfg, k)}, "gpus": gdata,
-                          "tasks": [dict(t) for t in tasks]}, ensure_ascii=False, indent=2))
+                          "tasks": [dict(t, remaining_sec=eta_remaining(t, now)) for t in tasks]}, ensure_ascii=False, indent=2))
         return
     out = []
     out.append(table(GPU_HEADERS, rows) if rows else "（暂无 GPU 数据）")
@@ -991,10 +1031,10 @@ def render_status(cfg, c, show_all, as_json, mine=False):
             tu = ",".join("%d%%" % round(u) if u is not None else "?" for u in us) or "-"
         req = "%d卡" % t["n_gpus"] + (" %sG" % gb(t["mem_mb"]) if t["mem_mb"] else "") + (" 独占" if t["exclusive"] else "")
         trows.append(["#%d" % t["id"], STATE_ZH.get(t["state"], t["state"]), t["owner"] or "-", task_where(t),
-                      short(t["name"], 28), req, tu, t["priority"], dur(age),
+                      short(t["name"], 28), req, tu, t["priority"], dur(age), eta_text(t, now),
                       mark or (short(t["error"], 30) if t["error"] else (short(t["note"], 30) if t["note"] else ""))])
     if trows:
-        out.append(table(["ID", "状态", "提交人", "位置", "名称", "需求", "利用率", "优先级", "时长", "备注"], trows))
+        out.append(table(["ID", "状态", "提交人", "位置", "名称", "需求", "利用率", "优先级", "时长", "剩余", "备注"], trows))
     else:
         out.append("队列为空")
     if not show_all and n_fin:
@@ -1014,6 +1054,10 @@ def cmd_add(cfg, c, a):
     on = [int(x) for x in a.on.split(",")] if a.on else None
     if on and len(on) < a.gpus:
         sys.exit("--on 指定的卡数少于 -g")
+    try:
+        est = parse_duration(a.eta) if a.eta is not None else None
+    except ValueError as e:
+        sys.exit(str(e))
     me = login_user()
     if a.user and me != "root":
         sys.exit("非 root 账户不能指定提交人，提交人固定为登录名 %s" % me)
@@ -1030,11 +1074,11 @@ def cmd_add(cfg, c, a):
         env[k] = v
     with tx(c):
         cur = c.execute("INSERT INTO tasks(name,cmd,cwd,env,host_allow,gpu_allow,n_gpus,mem_mb,priority,exclusive,"
-                        "state,created_at,owner,run_as) VALUES(?,?,?,?,?,?,?,?,?,?, 'queued', ?,?,?)",
+                        "state,created_at,owner,run_as,est_sec,est_at) VALUES(?,?,?,?,?,?,?,?,?,?, 'queued', ?,?,?,?,?)",
                         (a.name or short(cmd_s, 30), cmd_s, os.path.abspath(a.cwd) if a.cwd else os.getcwd(),
                          json.dumps(env), json.dumps(hosts) if hosts else None, json.dumps(on) if on else None, a.gpus,
                          parse_mem(a.mem) if a.mem else None, a.priority, 1 if a.exclusive else 0, time.time(),
-                         owner, me))
+                         owner, me, est, time.time() if est else None))
         tid = cur.lastrowid
         t = c.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
         write_stamp(t)  # 写在事务里：凭证写不了就不入队
@@ -1281,7 +1325,12 @@ def cmd_show(cfg, c, a):
     t = c.execute("SELECT * FROM tasks WHERE id=?", (a.id,)).fetchone()
     if not t:
         sys.exit("#%d 不存在" % a.id)
-    d = dict(t)
+    d, now = dict(t), time.time()
+    rem = eta_remaining(t, now)
+    eta = eta_text(t, now)
+    if rem is not None:
+        eta += "（%s更新于 %s）" % ("" if t["state"] == "queued" else "预计 %s 结束，" % time.strftime(
+            "%F %T", time.localtime(now + rem)), time.strftime("%F %T", time.localtime(t["est_at"])))
     fmt_t = lambda x: time.strftime("%F %T", time.localtime(x)) if x else "-"
     print("#%d  %s  [%s]" % (d["id"], d["name"], STATE_ZH.get(d["state"], d["state"])))
     for k, v in [("提交人", "%s（以 %s 身份运行）" % (d["owner"], d["run_as"])), ("命令", d["cmd"]), ("工作目录", d["cwd"]),
@@ -1290,7 +1339,7 @@ def cmd_show(cfg, c, a):
                  ("限定主机", d["host_allow"] or "任意"), ("限定卡", d["gpu_allow"] or "任意"), ("优先级", d["priority"]),
                  ("位置", task_where(t)), ("PID", d["pid"] or "-"), ("入队", fmt_t(d["created_at"])),
                  ("开始", fmt_t(d["started_at"])), ("结束", fmt_t(d["ended_at"])), ("退出码", d["exit_code"]),
-                 ("备注", d["note"] or "-"), ("错误", d["error"] or "-")]:
+                 ("预估剩余", eta), ("备注", d["note"] or "-"), ("错误", d["error"] or "-")]:
         print("  %-6s %s" % (k, v))
 
 
@@ -1299,6 +1348,29 @@ def cmd_prio(cfg, c, a):
         n = c.execute("UPDATE tasks SET priority=? WHERE id=? AND state='queued'", (a.priority, a.id)).rowcount
         kick(c)
     print("#%d 优先级 → %d" % (a.id, a.priority) if n else "#%d 不在排队中" % a.id)
+
+
+def cmd_eta(cfg, c, a):
+    if bool(a.time) == a.clear:
+        sys.exit("用法：gpuq eta <id> <时长，如 45m / 3h / 1d12h> | --clear")
+    try:
+        sec = None if a.clear else parse_duration(a.time)
+    except ValueError as e:
+        sys.exit(str(e))
+    t = c.execute("SELECT * FROM tasks WHERE id=?", (a.id,)).fetchone()
+    if not t:
+        sys.exit("#%d 不存在" % a.id)
+    me = current_user()[0]
+    # 任务脚本给自己上报时放行：root 账户下按目录推断的提交人可能和入队时不同
+    if t["owner"] and t["owner"] != me and not a.force and os.environ.get("GPUQ_TASK_ID") != str(a.id):
+        sys.exit("#%d 是 %s 的任务（你是 %s），确认要改加 --force" % (a.id, t["owner"], me))
+    with tx(c):
+        n = c.execute("UPDATE tasks SET est_sec=?,est_at=? WHERE id=? AND state IN (%s)" % ",".join("?" * len(ACTIVE)),
+                      (sec, None if a.clear else time.time(), a.id) + ACTIVE).rowcount
+    if not n:
+        sys.exit("#%d 已结束，不能设置预估剩余时间" % a.id)
+    t = c.execute("SELECT * FROM tasks WHERE id=?", (a.id,)).fetchone()
+    print("#%d 已清除预估剩余时间" % a.id if a.clear else "#%d 预估剩余 → %s" % (a.id, eta_text(t, time.time())))
 
 
 def cmd_clean(cfg, c, a):
@@ -1391,6 +1463,7 @@ def main(argv=None):
     s.add_argument("--mem", help="每张卡预计显存，如 20G / 8000M")
     s.add_argument("-p", "--priority", type=int, default=0)
     s.add_argument("--exclusive", action="store_true", help="独占：只上空卡，且不再往上叠加")
+    s.add_argument("--eta", help="预计运行总时长，如 45m / 3h / 1d12h（只显示，不影响调度）")
     s.add_argument("--cwd", help="工作目录（默认当前目录）")
     s.add_argument("-e", "--env", action="append", help="额外环境变量 K=V，可多次")
     s.add_argument("--no-env", action="store_true", help="不继承当前 shell 的环境变量（默认继承，含 conda 环境）")
@@ -1418,6 +1491,11 @@ def main(argv=None):
     s = sp.add_parser("prio", help="修改排队任务优先级")
     s.add_argument("id", type=int)
     s.add_argument("priority", type=int)
+    s = sp.add_parser("eta", help="设置预估剩余时间（从现在起；排队中为预计总时长）")
+    s.add_argument("id", type=int)
+    s.add_argument("time", nargs="?", help="如 45m / 3h / 1d12h")
+    s.add_argument("--clear", action="store_true", help="清除")
+    s.add_argument("--force", action="store_true", help="允许改别人的任务")
     s = sp.add_parser("clean", help="清理已结束任务记录与远程日志")
     s.add_argument("--before", type=float, default=0, help="只清理 N 天前结束的")
     sp.add_parser("gpus", help="实时采样 GPU 状态")
@@ -1466,7 +1544,7 @@ def main(argv=None):
         sys.exit("需要主机名")
     if a.sub == "rm" and not a.ids and not a.all_queued:
         sys.exit("用法：gpuq rm <id...> [--kill] | --all-queued")
-    {"add": cmd_add, "rm": cmd_rm, "log": cmd_log, "show": cmd_show, "prio": cmd_prio, "clean": cmd_clean,
+    {"add": cmd_add, "rm": cmd_rm, "log": cmd_log, "show": cmd_show, "prio": cmd_prio, "eta": cmd_eta, "clean": cmd_clean,
      "gpus": cmd_gpus, "host": cmd_host}[a.sub](cfg, c, a)
 
 

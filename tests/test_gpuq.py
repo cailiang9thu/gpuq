@@ -598,5 +598,99 @@ class TestIdleReclaim(Base):
         self.assertIn("闲置回收", self.cli("status", "-a"))
 
 
+class TestEta(Base):
+    """预估剩余时间：只记录和显示，不影响调度。"""
+
+    def remaining(self, tid, now):
+        return self.q.eta_remaining(self.task(tid), now)
+
+    def row(self, tid):
+        return next(l for l in self.cli("status", "-a").splitlines() if l.startswith("#%d " % tid))
+
+    def test_parse_duration(self):
+        for text, sec in (("45m", 2700), ("3h", 10800), ("1d12h", 129600), ("1.5h", 5400), ("2H30M", 9000), ("90s", 90)):
+            self.assertEqual(self.q.parse_duration(text), sec, text)
+        for bad in ("", "3", "abc", "h", "0h", "-3h", "3h2d", "3h 5"):
+            with self.assertRaises(ValueError, msg=bad):
+                self.q.parse_duration(bad)
+
+    def test_format(self):
+        for sec, text in ((30, "<1m"), (2700, "45m"), (9600, "2h40m"), (10800, "3h"), (93600, "1d2h"), (-4200, "超时 1h10m")):
+            self.assertEqual(self.q.fmt_eta(sec), text)
+
+    def test_queue_time_not_counted(self):
+        a = self.add("--eta", "6h")
+        now = time.time()
+        self.c.execute("UPDATE tasks SET created_at=?,est_at=? WHERE id=?", (now - 36000, now - 36000, a))  # 已排队 10h
+        self.assertEqual(self.remaining(a, now), 21600)
+        self.assertIn("需 6h", self.row(a))
+        self.tick()
+        t = self.task(a)
+        self.assertEqual(t["state"], "running")
+        self.assertAlmostEqual(self.remaining(a, t["started_at"] + 3600), 18000, delta=1)  # 从开始运行起倒计时
+
+    def test_update_running_counts_from_now(self):
+        a = self.add("--eta", "1h")
+        self.tick()
+        now = time.time()
+        self.c.execute("UPDATE tasks SET started_at=?,est_at=? WHERE id=?", (now - 7800, now - 7800, a))
+        self.assertIn("超时 1h10m", self.row(a))
+        self.cli("eta", str(a), "3h")
+        self.assertAlmostEqual(self.remaining(a, time.time()), 10800, delta=10)
+        self.assertNotIn("超时", self.row(a))
+        self.assertIn("预计", self.cli("show", str(a)))
+        js = next(t for t in json.loads(self.cli("status", "--json"))["tasks"] if t["id"] == a)
+        self.assertAlmostEqual(js["remaining_sec"], 10800, delta=20)
+
+    def test_unset_and_clear(self):
+        a, b = self.add(), self.add("--eta", "2h")
+        self.assertIsNone(self.remaining(a, time.time()))
+        self.cli("eta", str(b), "--clear")
+        self.assertIsNone(self.remaining(b, time.time()))
+        self.assertNotIn("需 ", self.row(b))
+
+    def test_rejects_bad_input(self):
+        a = self.add()
+        self.assertIn("时长", self.cli("add", "--no-daemon", "--eta", "3", "--", "true", check=False))
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 1)  # 没入队
+        for args in ((str(a), "3"), (str(a),), (str(a), "3h", "--clear"), ("999", "3h")):
+            r = subprocess.run([sys.executable, os.path.join(ROOT, "gpuq.py"), "eta"] + list(args),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=os.environ.copy())
+            self.assertNotEqual(r.returncode, 0, args)
+        self.assertIsNone(self.task(a)["est_sec"])
+
+    def test_other_users_need_force(self):
+        a = self.add()
+        self.c.execute("UPDATE tasks SET owner='someone' WHERE id=?", (a,))
+        self.assertIn("--force", self.cli("eta", str(a), "3h", check=False))
+        self.assertIsNone(self.task(a)["est_sec"])
+        self.cli("eta", str(a), "3h", "--force")
+        self.assertEqual(self.task(a)["est_sec"], 10800)
+
+    def test_finished_task(self):
+        a = self.add("--eta", "2h", cmd="exit 0")
+        self.wait_state(a, ("done",))
+        self.assertIsNone(self.remaining(a, time.time()))
+        self.assertIn("已结束", self.cli("eta", str(a), "3h", check=False))
+
+    def test_self_report_from_job(self):
+        cmd = "%s %s eta $GPUQ_TASK_ID 45m; sleep 30" % (sys.executable, os.path.join(ROOT, "gpuq.py"))
+        a = self.add(cmd=cmd)
+        self.tick()
+        t0 = time.time()
+        while time.time() - t0 < 10 and self.task(a)["est_sec"] is None:
+            time.sleep(0.2)
+        self.assertEqual(self.task(a)["est_sec"], 2700)
+
+    def test_old_db_migrates(self):
+        a = self.add()
+        cols = [r[1] for r in self.c.execute("PRAGMA table_info(tasks)") if r[1] not in ("est_sec", "est_at")]
+        self.c.execute("CREATE TABLE old AS SELECT %s FROM tasks" % ",".join(cols))
+        self.c.execute("DROP TABLE tasks")
+        self.c.execute("ALTER TABLE old RENAME TO tasks")
+        self.cli("eta", str(a), "3h")
+        self.assertEqual(self.task(a)["est_sec"], 10800)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
